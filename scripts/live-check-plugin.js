@@ -8,7 +8,7 @@
 
 import * as esbuild from 'esbuild';
 import { fileURLToPath } from 'url';
-import { createRequire } from 'module';
+import Module, { createRequire } from 'module';
 import path, { dirname } from 'path';
 import fs from 'fs/promises';
 import os from 'os';
@@ -22,9 +22,24 @@ const MIN_CHAPTER_LENGTH = 200;
 const STEP_TIMEOUT_MS = 30_000;
 const CLOUDFLARE_HEADER_HINTS = ['cf-ray', 'cf-cache-status', 'cf-request-id'];
 
+const INCONCLUSIVE_PLUGIN_ERRORS = {
+  'Captcha error, please open in webview': 'Captcha challenge',
+  'Cloudflare is blocking requests. Try again later.': 'Cloudflare block',
+  'Too many requests (429). Please try again later.': 'HTTP 429 (rate limited)',
+};
+
+const FAIL_PLUGIN_ERRORS = new Set([
+  'Content not found (404), it may have been removed from this source.',
+  'Novel not found (404), it may have been removed from this source.',
+  'Chapter not found (404), it may have been removed from this source.',
+  'Authentication required. Please log in via WebView.',
+  'No readable content was found.',
+  'Invalid response from source.',
+]);
+
 /** @typedef {'PASS' | 'FAIL' | 'INCONCLUSIVE'} StepStatus */
 
-function isNetworkOrBlockError(error) {
+export function isNetworkOrBlockError(error) {
   const code = error?.code || error?.cause?.code;
   const message = String(error?.message || '');
   if (['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT'].includes(code)) {
@@ -33,10 +48,21 @@ function isNetworkOrBlockError(error) {
   if (/timed? ?out/i.test(message)) {
     return { inconclusive: true, reason: 'Timeout' };
   }
+  const pluginErrorReason =
+    INCONCLUSIVE_PLUGIN_ERRORS[code] ?? INCONCLUSIVE_PLUGIN_ERRORS[message];
+  if (pluginErrorReason) {
+    return { inconclusive: true, reason: pluginErrorReason };
+  }
+  if (FAIL_PLUGIN_ERRORS.has(code) || FAIL_PLUGIN_ERRORS.has(message)) {
+    return { inconclusive: false };
+  }
   // Only 403/503 indicate a block — a cf-ray/cf-cache-status header alone
   // just means the site is fronted by Cloudflare's CDN (true for a huge
   // share of the web) and says nothing about whether we were blocked.
   const status = error?.response?.status ?? error?.status;
+  if (status === 429) {
+    return { inconclusive: true, reason: 'HTTP 429 (rate limited)' };
+  }
   if (status === 403 || status === 503) {
     const headers = error?.response?.headers;
     const headerKeys = headers
@@ -75,8 +101,100 @@ async function withTimeout(promise, ms, label) {
   }
 }
 
-async function bundlePlugin(pluginPath) {
+export function parseCliArgs(argv) {
+  const pluginPaths = [];
+  const settings = {};
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      // pnpm forwards `--` literally into script arguments (`pnpm run check:plugin -- <file>`).
+      continue;
+    }
+    if (arg === '--setting' || arg.startsWith('--setting=')) {
+      const raw =
+        arg === '--setting' ? argv[++i] : arg.slice('--setting='.length);
+      if (raw === undefined) {
+        throw new Error('--setting requires a key=value argument.');
+      }
+      const eqIndex = raw.indexOf('=');
+      if (eqIndex <= 0) {
+        throw new Error(
+          `Invalid --setting value "${raw}" (expected key=value).`,
+        );
+      }
+      const key = raw.slice(0, eqIndex);
+      const rawValue = raw.slice(eqIndex + 1);
+      settings[key] =
+        rawValue === 'true' ? true : rawValue === 'false' ? false : rawValue;
+    } else if (arg.startsWith('--')) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      pluginPaths.push(arg);
+    }
+  }
+
+  return { pluginPaths, settings };
+}
+
+function createStorageSeedPlugin(settings) {
+  const entries = Object.entries(settings);
+  if (entries.length === 0) return null;
+
+  const storageLibPath = path.resolve(REPO_ROOT, 'src/lib/storage.ts');
+  const seedLines = entries
+    .map(
+      ([key, value]) =>
+        `storage.set(${JSON.stringify(key)}, ${JSON.stringify(value)});`,
+    )
+    .join('\n');
+
+  return {
+    name: 'seed-plugin-settings',
+    setup(build) {
+      build.onLoad({ filter: /storage\.ts$/ }, async args => {
+        if (path.resolve(args.path) !== storageLibPath) {
+          return undefined;
+        }
+        const source = await fs.readFile(args.path, 'utf8');
+        const marker = 'export const storage = new Storage();';
+        if (!source.includes(marker)) {
+          throw new Error(
+            'Could not find storage export marker in src/lib/storage.ts.',
+          );
+        }
+        return {
+          contents: source.replace(marker, () => `${marker}\n${seedLines}`),
+          loader: 'ts',
+        };
+      });
+    },
+  };
+}
+
+async function bundlePlugin(
+  pluginPath,
+  { settings = {}, externalModules = [] } = {},
+) {
   const absPath = path.resolve(REPO_ROOT, pluginPath);
+  const externalSet = new Set(externalModules);
+  const plugins = [];
+  if (externalSet.size > 0) {
+    plugins.push({
+      name: 'external-overrides',
+      setup(build) {
+        build.onResolve({ filter: /.*/ }, args =>
+          externalSet.has(args.path)
+            ? { path: args.path, external: true }
+            : null,
+        );
+      },
+    });
+  }
+  const seedPlugin = createStorageSeedPlugin(settings);
+  if (seedPlugin) {
+    plugins.push(seedPlugin);
+  }
   const result = await esbuild.build({
     entryPoints: [absPath],
     bundle: true,
@@ -89,6 +207,7 @@ async function bundlePlugin(pluginPath) {
       '@libs': path.join(REPO_ROOT, 'src/libs'),
       '@': path.join(REPO_ROOT, 'src'),
     },
+    ...(plugins.length > 0 ? { plugins } : {}),
   });
   const code = result.outputFiles[0].text;
   const unique = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -100,9 +219,25 @@ async function bundlePlugin(pluginPath) {
   return tmpFile;
 }
 
-async function loadPluginInstance(pluginPath) {
-  const bundledPath = await bundlePlugin(pluginPath);
+export async function loadPluginInstance(
+  pluginPath,
+  { settings = {}, overrides } = {},
+) {
+  const overrideKeys = overrides ? Object.keys(overrides) : [];
+  const bundledPath = await bundlePlugin(pluginPath, {
+    settings,
+    externalModules: overrideKeys,
+  });
+  const originalLoad = Module._load;
   try {
+    if (overrideKeys.length > 0) {
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (Object.prototype.hasOwnProperty.call(overrides, request)) {
+          return overrides[request];
+        }
+        return originalLoad.call(this, request, parent, isMain);
+      };
+    }
     // Plain CJS require(), not ESM import() — importing a CJS module from an
     // ESM context wraps the whole `module.exports` as `.default` (so a
     // `default` *named* export inside it ends up double-nested at
@@ -111,6 +246,7 @@ async function loadPluginInstance(pluginPath) {
     const mod = require(bundledPath);
     return mod.default ?? mod;
   } finally {
+    Module._load = originalLoad;
     delete require.cache[require.resolve(bundledPath)];
     await fs.unlink(bundledPath).catch(() => undefined);
   }
@@ -138,6 +274,19 @@ function defaultFilterValues(plugin) {
       { value: filter.value, type: filter.type },
     ]),
   );
+}
+
+export function validateParseNovelResult(novel, expectedPath, chapters) {
+  if (!novel?.name) {
+    return 'Missing novel name';
+  }
+  if (novel.path !== expectedPath) {
+    return `SourceNovel.path mismatch: expected "${expectedPath}", got "${novel.path}"`;
+  }
+  if (!chapters || chapters.length === 0) {
+    return 'No chapters returned';
+  }
+  return null;
 }
 
 async function runChecks(plugin) {
@@ -212,11 +361,14 @@ async function runChecks(plugin) {
       );
       chapters = page?.chapters;
     }
-    if (!novel?.name || !chapters || chapters.length === 0) {
+    const validationError = validateParseNovelResult(
+      novel,
+      firstNovel.path,
+      chapters,
+    );
+    if (validationError) {
       parseNovelStep.status = 'FAIL';
-      parseNovelStep.detail = !novel?.name
-        ? 'Missing novel name'
-        : 'No chapters returned';
+      parseNovelStep.detail = validationError;
       return steps;
     }
     parseNovelStep.status = 'PASS';
@@ -295,13 +447,67 @@ async function probeSiteReachability(site) {
   }
 }
 
-async function checkPlugin(pluginPath) {
+export async function suggestMatchingPluginPaths(pluginPath) {
+  const absPath = path.resolve(REPO_ROOT, pluginPath);
+  const exists = await fs
+    .access(absPath)
+    .then(() => true)
+    .catch(() => false);
+  if (exists) {
+    return '';
+  }
+
+  const dir = path.dirname(absPath);
+  const base = path.basename(absPath);
+  const normalize = s => s.replace(/[\s-.]+/g, '').toLowerCase();
+  const generatorMatch = base.match(/(\[[^\]]+\])\.ts$/i);
+  const generatorTag = generatorMatch ? generatorMatch[1].toLowerCase() : null;
+
+  const entries = await fs.readdir(dir).catch(() => []);
+  const targetNorm = normalize(base);
+  const exactMatches = entries.filter(
+    entry =>
+      entry !== base &&
+      entry.endsWith('.ts') &&
+      normalize(entry) === targetNorm,
+  );
+
+  if (exactMatches.length > 0) {
+    const formatted = exactMatches.map(entry => {
+      const fullPath = path.join(dir, entry);
+      const rel = path.relative(REPO_ROOT, fullPath);
+      return rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+        ? rel
+        : entry;
+    });
+    return `Did you mean: ${formatted.join(', ')}?`;
+  }
+
+  if (generatorTag) {
+    return 'Generated multisrc file not found — run "npm run build:multisrc" first (note: spaces, hyphens, and dots are stripped from sourceName).';
+  }
+  return '';
+}
+
+async function checkPlugin(pluginPath, settings = {}) {
   const result = { pluginPath, steps: [], loadError: null };
+  // Parked broken sources are deliberately excluded from production
+  // compilation (see tsconfig.production.json) — live-checking them can
+  // only fail by design, so short-circuit to INCONCLUSIVE (never a FAIL).
+  if (pluginPath.endsWith('.broken.ts')) {
+    const step = makeStep('parkedBrokenSource');
+    step.status = 'INCONCLUSIVE';
+    step.detail =
+      'Parked broken source (*.broken.ts): excluded from production compilation; live check skipped.';
+    result.steps = [step];
+    return result;
+  }
   let plugin;
   try {
-    plugin = await loadPluginInstance(pluginPath);
+    plugin = await loadPluginInstance(pluginPath, { settings });
   } catch (error) {
-    result.loadError = error.message;
+    const hint = await suggestMatchingPluginPaths(pluginPath);
+    result.loadError = hint ? `${error.message}\n${hint}` : error.message;
     return result;
   }
 
@@ -373,10 +579,22 @@ function printReport(results) {
 }
 
 async function main() {
-  const pluginPaths = process.argv.slice(2);
+  let parsed;
+  try {
+    parsed = parseCliArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    console.error(
+      'Usage: node scripts/live-check-plugin.js [--setting key=value ...] <plugin.ts> [more.ts...]',
+    );
+    process.exitCode = 2;
+    return;
+  }
+
+  const { pluginPaths, settings } = parsed;
   if (pluginPaths.length === 0) {
     console.error(
-      'Usage: node scripts/live-check-plugin.mjs <plugin.ts> [more.ts...]',
+      'Usage: node scripts/live-check-plugin.js [--setting key=value ...] <plugin.ts> [more.ts...]',
     );
     process.exitCode = 2;
     return;
@@ -384,7 +602,7 @@ async function main() {
 
   const results = [];
   for (const pluginPath of pluginPaths) {
-    results.push(await checkPlugin(pluginPath));
+    results.push(await checkPlugin(pluginPath, settings));
   }
 
   const hasFail = printReport(results);
@@ -394,7 +612,9 @@ async function main() {
   process.exitCode = hasFail ? 1 : 0;
 }
 
-main().catch(error => {
-  console.error('Fatal error:', error);
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch(error => {
+    console.error('Fatal error:', error);
+    process.exitCode = 1;
+  });
+}

@@ -1,4 +1,4 @@
-import { FilterToValues, Filters } from '@libs/filterInputs';
+import { FilterOption, FilterToValues, Filters } from '@libs/filterInputs';
 export namespace Plugin {
   export type ChapterItem = {
     name: string;
@@ -33,6 +33,15 @@ export namespace Plugin {
     status?: string;
     /** Rating out of 5 as float */
     rating?: number;
+    /** Number of ratings behind `rating` */
+    ratingCount?: number;
+    /**
+     * Display-ready extra stats, shown in order
+     * ```js
+     * novel.info = [{ label: 'Views', value: '82.2M' }];
+     * ```
+     */
+    info?: { label: string; value: string }[];
     chapters?: ChapterItem[];
   } & NovelItem;
 
@@ -89,6 +98,15 @@ export namespace Plugin {
     parseNovel(novelPath: string): Promise<SourceNovel>;
     parseChapter(chapterPath: string): Promise<string>;
     searchNovels(searchTerm: string, pageNo: number): Promise<NovelItem[]>;
+    /**
+     * Optional suggestion source for filters flagged with `autocomplete: true`.
+     * Called with the filter's key and the text typed so far; return the
+     * matching options (an empty array when nothing matches).
+     */
+    getFilterSuggestions?(
+      filterKey: string,
+      query: string,
+    ): Promise<FilterOption[]>;
     resolveUrl?(path: string, isNovel?: boolean): string;
   };
 

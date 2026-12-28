@@ -1,17 +1,166 @@
 import { CheerioAPI, load as parseHTML } from 'cheerio';
 import { Parser } from 'htmlparser2';
 import { Plugin } from '@/types/plugin';
-import { defaultCover } from '@libs/defaultCover';
 import { NovelStatus } from '@libs/novelStatus';
 import { fetchApi } from '@libs/fetch';
 import { Filters, FilterTypes } from '@libs/filterInputs';
+import {
+  PluginError,
+  assertNoChallenge,
+  createPluginError,
+  httpError,
+  isChallengeHtml,
+} from '@libs/pluginError';
+
+const CHAPTER_FETCH_GAP_MS = 1000;
+const CHAPTER_WEBVIEW_HINT =
+  'Cloudflare check required: open the chapter in WebView, complete the check, then retry.';
+const SITE_WEBVIEW_HINT =
+  'Cloudflare check required: open the source in WebView, complete the check, then retry.';
+const LOGIN_HINT = 'Logging in through WebView may raise the limit.';
+const SITE_MESSAGE_MAX_LENGTH = 300;
 
 class FuckNovelpia implements Plugin.PluginBase {
   id = 'FuckNovelpia';
   name = 'FuckNovelpia';
   icon = 'src/en/fucknovelpia/icon.png';
   site = 'https://fucknovelpia.com/';
-  version = '1.1.1';
+  version = '1.1.7';
+
+  lastChapterFetchAt = 0;
+
+  sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  // Space chapter requests by at least 1s. The app already waits 1s after a
+  // successful download, so this mainly slows bursts of failed chapter
+  // fetches that would otherwise fire immediately and trip Cloudflare sooner.
+  // A single read after a pause is not delayed.
+  async paceChapterFetch(): Promise<void> {
+    const waitMs = this.lastChapterFetchAt + CHAPTER_FETCH_GAP_MS - Date.now();
+    if (waitMs > 0) {
+      await this.sleep(waitMs);
+    }
+    this.lastChapterFetchAt = Date.now();
+  }
+
+  // The site intermittently swaps in anti-scrape pages (nginx 403, a custom
+  // "Blocked" 429 page, or a Cloudflare challenge) whose bodies contain no
+  // reader markup. Parsing those silently produced empty chapters/novel lists
+  // (issue #2540). Throw PluginError instead. Lists and chapters wait out a 429
+  // once; novel pages do not, see parseNovel.
+  //
+  // Do not override User-Agent. fetchApi already sends the app's configured
+  // agent, the same one WebView uses when the reader solves Cloudflare.
+  // A hardcoded desktop agent does not match that cf_clearance cookie, so the
+  // site keeps answering 403 after the check succeeds (issue #2730).
+  //
+  // Cloudflare only challenges chapter.php; the homepage and novel pages load
+  // without a check. So "open the plugin in WebView" (which loads the homepage)
+  // never earns a cf_clearance cookie. Point readers at the WebView button on
+  // the chapter screen instead, which opens the challenged chapter URL. The
+  // app's fetch shares WebView's cookie store and user agent, so the retry
+  // then goes through until the clearance expires (issue #2988).
+  //
+  // Do not treat "/cdn-cgi/challenge-platform" in the body as a block: normal
+  // pages also load Cloudflare's jsd script from that path. The site's own
+  // refusals carry that script too (a bare nginx 403, seen 2026-12-23) and are
+  // not a Cloudflare check, so report what the site said instead.
+  throwIfBlocked(
+    response: Response,
+    body: string,
+    url: string,
+    isChapter: boolean,
+  ): void {
+    const hint = isChapter ? CHAPTER_WEBVIEW_HINT : SITE_WEBVIEW_HINT;
+    const mitigated = (
+      response.headers.get('cf-mitigated') || ''
+    ).toLowerCase();
+    const isRefusal = [403, 429, 503].includes(response.status);
+    // Cloudflare's own rate limit page is a 429 with "Cloudflare" in its title,
+    // which isChallengeHtml would take for a check.
+    const isChallengePage =
+      response.status === 429
+        ? /<title[^>]*>\s*just a moment/i.test(body)
+        : isRefusal && isChallengeHtml(body, url, response.url);
+    if ((mitigated && mitigated !== 'none') || isChallengePage) {
+      throw createPluginError(PluginError.Cloudflare, {
+        status: response.status,
+        message: hint,
+        url: response.url || url,
+      });
+    }
+    if (!response.ok) {
+      throw httpError(
+        response.status,
+        isRefusal ? this.refusalMessage(response.status, body) : undefined,
+        response.url || url,
+      );
+    }
+    assertNoChallenge(body, url, response.url, hint);
+  }
+
+  // The readable text of a page that is not the one we asked for, or '' when it
+  // is only a server's stock error page ("403 Forbidden nginx").
+  siteMessage(body: string): string {
+    const $ = parseHTML(body);
+    $(
+      'head, script, style, noscript, template, svg, nav, header, footer',
+    ).remove();
+    // Keep words of neighbouring elements apart.
+    $('body *').after(' ');
+    const text = $('body').text().replace(/\s+/g, ' ').trim();
+    const withoutStockText = text.replace(
+      /\b(?:[45]\d\d|error|forbidden|too many requests|service (?:temporarily )?unavailable|nginx(?:\/[\d.]+)?|cloudflare)\b/gi,
+      '',
+    );
+    if (!/[^\s!-/:-@[-`{-~–—]/.test(withoutStockText)) return '';
+
+    const mentionsLimit =
+      /\blimit|\b(?:log|sign)(?:ged|ging|ned|ning)?[ -]?in\b/i;
+    // Being rate limited for a moment has nothing to do with the reader's account.
+    const hint = mentionsLimit.test(text.replace(/\brate[ -]?limit\w*/gi, ''))
+      ? ' ' + LOGIN_HINT
+      : '';
+    const shortened =
+      text.length > SITE_MESSAGE_MAX_LENGTH
+        ? text.slice(0, SITE_MESSAGE_MAX_LENGTH).replace(/\s+\S*$/, '') + '…'
+        : text;
+    return `Site says: "${shortened}"${hint}`;
+  }
+
+  refusalMessage(status: number, body: string): string {
+    const message = this.siteMessage(body);
+    if (message) return message;
+    return status === 429
+      ? 'FuckNovelpia is getting too many requests (429). Wait a few minutes, then retry.'
+      : `FuckNovelpia refused the request (${status}) without giving a reason. Try again later.`;
+  }
+
+  async fetchHtml(
+    url: string,
+    { isChapter = false, retryRateLimit = true } = {},
+  ): Promise<string> {
+    if (isChapter) {
+      await this.paceChapterFetch();
+    }
+    let response = await fetchApi(url);
+    if (response.status === 429 && retryRateLimit) {
+      // Its 429s usually omit Retry-After, and Number(null) is 0, so parse it
+      // explicitly to keep the fallback wait instead of retrying instantly.
+      const retryAfter = parseInt(
+        response.headers.get('Retry-After') || '',
+        10,
+      );
+      const waitMs = (isNaN(retryAfter) ? 2 : Math.min(retryAfter, 10)) * 1000;
+      await this.sleep(waitMs);
+      response = await fetchApi(url);
+    }
+    const body = await response.text();
+    this.throwIfBlocked(response, body, url, isChapter);
+    return body;
+  }
 
   // Returns false once the site has silently clamped us past the real last page.
   hasRequestedPage(cheerio: CheerioAPI, requestedPage: number): boolean {
@@ -43,7 +192,7 @@ class FuckNovelpia implements Plugin.PluginBase {
       novels.push({
         path,
         name: title,
-        cover: img || defaultCover,
+        cover: img,
       });
     });
 
@@ -52,8 +201,7 @@ class FuckNovelpia implements Plugin.PluginBase {
 
   async parseLatestUpdates() {
     const link = this.site + 'updates.php';
-    const response = await fetchApi(link);
-    const html = await response.text();
+    const html = await this.fetchHtml(link);
     const novels: Plugin.NovelItem[] = [];
     let tempNovel: Partial<Plugin.NovelItem> = {};
     const seen = new Set<string>();
@@ -168,8 +316,7 @@ class FuckNovelpia implements Plugin.PluginBase {
 
     const link = this.site + 'search.php?' + params.toString();
 
-    const result = await fetchApi(link);
-    const body = await result.text();
+    const body = await this.fetchHtml(link);
 
     const loadedCheerio = parseHTML(body);
 
@@ -178,8 +325,10 @@ class FuckNovelpia implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const result = await fetchApi(this.site + novelPath);
-    const body = await result.text();
+    // The site limits how many novels a reader may open per day (issue #3054),
+    // so never spend a second view on an automatic retry.
+    const url = this.site + novelPath;
+    const body = await this.fetchHtml(url, { retryRateLimit: false });
 
     const loadedCheerio = parseHTML(body);
 
@@ -188,11 +337,12 @@ class FuckNovelpia implements Plugin.PluginBase {
     ).text();
 
     let parsed: {
-      name?: string;
-      image?: string;
-      description?: string;
-      author?: { name?: string } | { name?: string }[];
-      genre?: string[];
+      '@type'?: string;
+      'name'?: string;
+      'image'?: string;
+      'description'?: string;
+      'author'?: { name?: string } | { name?: string }[];
+      'genre'?: string[];
     } = {};
     try {
       parsed = JSON.parse(novelInfo);
@@ -200,8 +350,25 @@ class FuckNovelpia implements Plugin.PluginBase {
       // JSON-LD missing or malformed — fields will fall back to defaults
     }
 
+    // A 200 page without any novel markup is a notice from the site. Returning
+    // it as a novel would let the app save an "Untitled" entry.
+    if (
+      parsed['@type'] !== 'Book' &&
+      !loadedCheerio(
+        '#chapter-list, .hero-summary, .info-list, .status-badge, .genre-pill',
+      ).length
+    ) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        status: 200,
+        message:
+          this.siteMessage(body) ||
+          'FuckNovelpia sent a page without novel details. Open the novel in WebView to see it.',
+        url,
+      });
+    }
+
     const name = parsed.name || loadedCheerio('h1').text().trim();
-    const cover = parsed.image || defaultCover;
+    const cover = parsed.image;
     const summary =
       parsed.description || loadedCheerio('.hero-summary').text().trim();
     let author = [parsed.author]
@@ -267,14 +434,20 @@ class FuckNovelpia implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const result = await fetchApi(this.site + chapterPath);
-    const body = await result.text();
+    const body = await this.fetchHtml(this.site + chapterPath, {
+      isChapter: true,
+    });
     const $ = parseHTML(body);
 
     const chapter = $('.reader').first();
 
+    // A 200 without reader markup is a changed/blocked page, not an empty
+    // chapter — never report a false empty-success. Image-only chapters are
+    // valid and must not be treated as empty.
     if (!chapter.length) {
-      return '';
+      throw createPluginError(PluginError.EmptyContent, {
+        message: CHAPTER_WEBVIEW_HINT,
+      });
     }
 
     // Remove things that aren't part of the chapter
@@ -282,7 +455,13 @@ class FuckNovelpia implements Plugin.PluginBase {
     chapter.find('script').remove();
     chapter.find('style').remove();
 
-    return chapter.html()?.replace(/&nbsp;/g, ' ') ?? '';
+    const html = chapter.html()?.replace(/&nbsp;/g, ' ') ?? '';
+    if (!chapter.text().trim() && !chapter.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent, {
+        message: CHAPTER_WEBVIEW_HINT,
+      });
+    }
+    return html;
   }
 
   async searchNovels(
@@ -311,8 +490,7 @@ class FuckNovelpia implements Plugin.PluginBase {
 
     const link = this.site + 'search.php?' + params.toString();
 
-    const result = await fetchApi(link);
-    const body = await result.text();
+    const body = await this.fetchHtml(link);
     const loadedCheerio = parseHTML(body);
 
     if (!this.hasRequestedPage(loadedCheerio, page)) return [];

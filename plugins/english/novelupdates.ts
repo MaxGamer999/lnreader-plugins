@@ -1,15 +1,53 @@
 import { CheerioAPI, load as parseHTML } from 'cheerio';
+import { AnyNode } from 'domhandler';
 import { fetchApi } from '@libs/fetch';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { Plugin } from '@/types/plugin';
 
+// Each translation group costs one extra request per novel refresh, so only
+// this many groups are looked up, a few at a time.
+const MAX_GROUP_LOOKUPS = 20;
+const PARALLEL_GROUP_LOOKUPS = 3;
+// Requests have no timeout of their own, so a stalled lookup must not hold back
+// the chapters for longer than this.
+const GROUP_LOOKUP_TIME_LIMIT_MS = 30000;
+
 class NovelUpdates implements Plugin.PluginBase {
   id = 'novelupdates';
   name = 'Novel Updates';
-  version = '0.9.9';
+  version = '0.9.13';
   icon = 'src/en/novelupdates/icon.png';
   customCSS = 'src/en/novelupdates/customCSS.css';
   site = 'https://www.novelupdates.com/';
+
+  private cloudflareError(label: string, status: number) {
+    return Object.assign(
+      new Error(
+        'Cloudflare protection detected ' +
+          label +
+          ' (HTTP ' +
+          status +
+          '). Please try opening the plugin in WebView first to solve the challenge, or sign in to your Novel Updates account there, then retry.',
+      ),
+      { status },
+    );
+  }
+
+  private assertNotBlocked(response: Response, body: string, label: string) {
+    // Blocked clients get HTTP 403/503, or occasionally HTTP 200 with a
+    // Cloudflare interstitial. Detection relies on window._cf_chl_opt, which
+    // only the interstitial defines: plain phrases ("just a moment") occur in
+    // novel titles/descriptions, and the challenge-platform beacon script that
+    // Cloudflare injects into pages served to already-solved sessions must not
+    // be treated as a block, otherwise valid browser-cookie fetches fail.
+    if (
+      response.status === 403 ||
+      response.status === 503 ||
+      /_cf_chl_opt/.test(body)
+    ) {
+      throw this.cloudflareError(label, response.status ?? 403);
+    }
+  }
 
   parseNovels(loadedCheerio: CheerioAPI) {
     const novels: Plugin.NovelItem[] = [];
@@ -74,14 +112,157 @@ class NovelUpdates implements Plugin.PluginBase {
 
     const response = await fetchApi(url);
     const body = await response.text();
+    this.assertNotBlocked(response, body, 'on the novel list');
     const loadedCheerio = parseHTML(body);
     return this.parseNovels(loadedCheerio);
+  }
+
+  private async postAjax(fields: Record<string, string>) {
+    const formData = new FormData();
+    Object.keys(fields).forEach(key => formData.append(key, fields[key]));
+
+    const response = await fetchApi(`${this.site}wp-admin/admin-ajax.php`, {
+      method: 'POST',
+      body: formData,
+    });
+    return { response, html: await response.text() };
+  }
+
+  private getReleasePath(loadedCheerio: CheerioAPI, row: AnyNode) {
+    // The first link is "Go to chapter page", the second is the release.
+    const href = loadedCheerio(row).find('a').first().next().attr('href');
+    if (!href) return undefined;
+    return (href.startsWith('http') ? href : 'https:' + href).replace(
+      this.site,
+      '',
+    );
+  }
+
+  private async fetchGroupData(fields: Record<string, string>) {
+    const { response, html } = await this.postAjax(fields);
+    this.assertNotBlocked(response, html, 'on the translation groups');
+    if (!response.ok || html.trim() === '0') {
+      throw new Error('Translation group lookup failed: ' + response.status);
+    }
+    return parseHTML(html);
+  }
+
+  /**
+   * Finds the translation group(s) of each release. The chapter list itself does
+   * not name them, so a lone group is applied to every chapter; otherwise the
+   * list is requested again once per group and matched by release path. When any
+   * lookup fails, no further ones are started and the whole search fails, so a
+   * joint release never carries only some of its groups. Past MAX_GROUP_LOOKUPS
+   * groups, releases are matched to the groups that were looked up.
+   */
+  private async findGroups(novelId: string, lookup: { stopped: boolean }) {
+    const groupsCheerio = await this.fetchGroupData({
+      action: 'nd_getgroupnovel',
+      mygrr: '0',
+      mypostid: novelId,
+    });
+    const groups: { id: string; name: string }[] = [];
+    groupsCheerio('div.checkbox').each((_, el) => {
+      const id = groupsCheerio(el)
+        .find('input.grp-filter-attr')
+        .attr('value')
+        ?.trim();
+      const name = groupsCheerio(el).text().replace(/\s+/g, ' ').trim();
+      if (id && name && !groups.some(group => group.id === id)) {
+        groups.push({ id, name });
+      }
+    });
+
+    if (groups.length === 1) {
+      return () => [groups[0].name];
+    }
+
+    // The app filters on the joined names, so their order must not depend on
+    // the order the site happens to list the groups in.
+    groups.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const queue = groups.slice(0, MAX_GROUP_LOOKUPS);
+    const pathsByGroup: Record<string, boolean>[] = queue.map(() => ({}));
+
+    let next = 0;
+    const lookUpGroups = async () => {
+      while (!lookup.stopped && next < queue.length) {
+        const index = next++;
+        try {
+          const releases = await this.fetchGroupData({
+            action: 'nd_getchapters',
+            mygrr: '0',
+            mygrpfilter: queue[index].id,
+            mypostid: novelId,
+          });
+          const rows = releases('li.sp_li_chp');
+          if (!rows.length && !releases('ol.sp_chp').length) {
+            throw new Error('Translation group lookup returned no list');
+          }
+          rows.each((_, el) => {
+            const path = this.getReleasePath(releases, el);
+            if (path) pathsByGroup[index][path] = true;
+          });
+        } catch (error) {
+          lookup.stopped = true;
+          throw error;
+        }
+      }
+    };
+    const lanes: Promise<void>[] = [];
+    for (let i = 0; i < PARALLEL_GROUP_LOOKUPS; i++) {
+      lanes.push(lookUpGroups());
+    }
+    await Promise.all(lanes);
+
+    return (path: string) =>
+      queue
+        .filter((_, index) => pathsByGroup[index][path])
+        .map(group => group.name)
+        .filter((name, index, all) => all.indexOf(name) === index);
+  }
+
+  /**
+   * Adds the translation group(s) to each chapter. Groups are optional: when the
+   * search fails or takes too long, no chapter is labelled.
+   */
+  private async addGroups(chapters: Plugin.ChapterItem[], novelId: string) {
+    const lookup = { stopped: false };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeLimit = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), GROUP_LOOKUP_TIME_LIMIT_MS);
+    });
+    try {
+      const groupsOf = await Promise.race([
+        this.findGroups(novelId, lookup),
+        timeLimit,
+      ]);
+      if (!groupsOf) return;
+      chapters.forEach(chapter => {
+        const names = groupsOf(chapter.path);
+        if (names.length) chapter.scanlator = names;
+      });
+    } catch {
+      // The chapter list is complete without groups.
+    } finally {
+      lookup.stopped = true;
+      clearTimeout(timer);
+    }
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = this.site + novelPath;
     const response = await fetchApi(url);
     const body = await response.text();
+
+    // Novel Updates answers non-browser clients with a Cloudflare managed
+    // challenge (HTTP 403/503 "Just a moment..."), whose page contains none
+    // of the series markup below. The app's fetch cannot solve the check;
+    // opening the novel in WebView does — signing in to a Novel Updates
+    // account passes it too — and the app's fetch then reuses those cookies
+    // for both this page and the chapter AJAX, so point readers at that
+    // path instead of failing with a parsing error on the challenge page.
+    this.assertNotBlocked(response, body, 'on this novel');
+
     const loadedCheerio = parseHTML(body);
 
     const novel: Plugin.SourceNovel = {
@@ -113,16 +294,44 @@ class NovelUpdates implements Plugin.PluginBase {
       novel.rating = parseFloat(rating);
     }
 
-    const novelId = loadedCheerio('input#mypostid').attr('value')!;
-    const formData = new FormData();
-    formData.append('action', 'nd_getchapters');
-    formData.append('mygrr', '0');
-    formData.append('mypostid', novelId);
+    // Series pages no longer reliably expose input#mypostid; fall back to
+    // WordPress body class / sid links so chapter AJAX still works.
+    const novelId =
+      loadedCheerio('input#mypostid').attr('value') ||
+      loadedCheerio('body')
+        .attr('class')
+        ?.match(/\bpostid-(\d+)\b/)?.[1] ||
+      loadedCheerio('a[href*="sid="]')
+        .attr('href')
+        ?.match(/[?&]sid=(\d+)/)?.[1];
+    if (!novelId) {
+      throw new Error('Novel id not found on series page.');
+    }
 
-    const chaptersHtml = await fetchApi(`${this.site}wp-admin/admin-ajax.php`, {
-      method: 'POST',
-      body: formData,
-    }).then(data => data.text());
+    const { response: chaptersResponse, html: chaptersHtml } =
+      await this.postAjax({
+        action: 'nd_getchapters',
+        mygrr: '0',
+        mypostid: novelId,
+      });
+    // The chapter AJAX endpoint is blocked separately from the series page:
+    // Cloudflare answers the POST with a 403 challenge (sometimes with HTTP
+    // 200), or WordPress replies "0" when the request never reaches the plugin
+    // hook. Report the same WebView guidance rather than parsing a blocked
+    // body into an empty chapter list.
+    this.assertNotBlocked(
+      chaptersResponse,
+      chaptersHtml,
+      'on the chapter list',
+    );
+    if (chaptersHtml.trim() === '0') {
+      throw Object.assign(
+        new Error(
+          'Novel Updates refused the chapter list request. Please try opening the plugin in WebView first to solve the Cloudflare challenge, or sign in to your Novel Updates account there, then retry.',
+        ),
+        { status: chaptersResponse.status },
+      );
+    }
 
     const chaptersCheerio = parseHTML(chaptersHtml);
     const chapters: Plugin.ChapterItem[] = [];
@@ -137,17 +346,19 @@ class NovelUpdates implements Plugin.PluginBase {
         .replace(/\b\w/g, l => l.toUpperCase())
         .trim();
 
-      const chapterPath =
-        'https:' + chaptersCheerio(el).find('a').first().next().attr('href');
+      const chapterPath = this.getReleasePath(chaptersCheerio, el);
+      if (!chapterPath) return;
 
-      if (chapterPath)
-        chapters.push({
-          name: chapterName,
-          path: chapterPath.replace(this.site, ''),
-        });
+      chapters.push({
+        name: chapterName,
+        path: chapterPath,
+      });
     });
 
     novel.chapters = chapters.reverse();
+    if (chapters.length) {
+      await this.addGroups(chapters, novelId);
+    }
     return novel;
   }
 
@@ -835,11 +1046,46 @@ class NovelUpdates implements Plugin.PluginBase {
         }
         break;
       }
-      // Last edited in 0.9.0 by Batorian - 19/03/2025
+      // Last edited in 0.9.12 - 25/11/2026
       case 'readingpia': {
-        bloatElements = ['.ezoic-ad', '.ezoic-adpicker-ad', '.ez-video-wrap'];
+        bloatElements = [
+          'script',
+          'style',
+          'noscript',
+          'ins',
+          'iframe',
+          '[style*="display:none"]',
+          '[style*="display: none"]',
+          '.advertisement',
+          '.advertisement_warpper',
+          '.novel-promo-card',
+          '.promo-container',
+          '.comments',
+          '.ezoic-ad',
+          '.ezoic-adpicker-ad',
+          '.ez-video-wrap',
+        ];
         bloatElements.forEach(tag => loadedCheerio(tag).remove());
-        chapterText = loadedCheerio('.chapter-body').html()!;
+
+        const chapterBody = loadedCheerio('.chapter-body').first();
+        if (chapterBody.length && chapterBody.text().trim()) {
+          chapterText = chapterBody.html()!;
+          break;
+        }
+
+        const container = loadedCheerio('main > div')
+          .toArray()
+          .map(el => loadedCheerio(el))
+          .sort((a, b) => b.find('p').length - a.find('p').length)[0];
+        if (!container || !container.find('p').length) {
+          throw new Error('ReadingPia: chapter text not found');
+        }
+        container.find('a').each((_, el) => {
+          if (!loadedCheerio(el).text().replace(/\s+/g, ' ').trim()) {
+            loadedCheerio(el).remove();
+          }
+        });
+        chapterText = container.html() || '';
         break;
       }
       // Last edited in 0.9.0 by Batorian - 19/03/2025
@@ -1319,6 +1565,7 @@ class NovelUpdates implements Plugin.PluginBase {
     const url = `${this.site}series-finder/?sf=1&sh=${searchTerm}&sort=srank&order=asc&pg=${page}`;
     const response = await fetchApi(url);
     const body = await response.text();
+    this.assertNotBlocked(response, body, 'on the novel list');
 
     const loadedCheerio = parseHTML(body);
 

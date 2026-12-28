@@ -95,6 +95,11 @@ const globalsHermes = [
   'FormData',
   'Headers',
   'Intl',
+  'Request',
+  'RequestInit',
+  'Response',
+  'TextDecoder',
+  'TextEncoder',
   'URL',
   'URLSearchParams',
   'WebSocket',
@@ -103,6 +108,8 @@ const globalsHermes = [
   '__dirname',
   '__fbBatchedBridgeConfig',
   'alert',
+  'atob',
+  'btoa',
   'cancelAnimationFrame',
   'cancelIdleCallback',
   'clearImmediate',
@@ -131,19 +138,22 @@ export default tseslint.config(
   {
     ignores: [
       '.js',
+      '.dist',
+      'dist',
       'docs',
       'proxy_server.js',
       'plugins/*/*\\[*\\]*.ts', // Files with square brackets in their names
     ],
   },
   {
-    files: ['./plugins/*/*.ts', './plugins/multisrc/*/template.ts'],
+    files: ['plugins/*/*.ts', 'plugins/multisrc/*/template.ts'],
     rules: {
       'no-unused-vars': 'off',
       '@typescript-eslint/no-unused-vars': 'warn',
       '@typescript-eslint/no-explicit-any': 'warn',
       '@typescript-eslint/ban-ts-comment': 'off',
       '@typescript-eslint/consistent-type-definitions': ['error', 'type'],
+      'no-throw-literal': 'error',
       'no-case-declarations': 'warn',
       'no-undef': 'error',
       'no-restricted-imports': [
@@ -154,7 +164,20 @@ export default tseslint.config(
               group: ['@/lib/fetch*'],
               message: 'Use @libs/fetch instead of @/lib/fetch',
             },
+            {
+              group: ['@/lib/pluginError*'],
+              message: 'Use @libs/pluginError instead of @/lib/pluginError',
+            },
           ],
+        },
+      ],
+      'no-restricted-syntax': [
+        'warn',
+        {
+          selector:
+            'PropertyDefinition[key.name!="site"] > CallExpression[callee.object.name="storage"][callee.property.name="get"], PropertyDefinition[key.name!="site"] > :not(ArrowFunctionExpression, FunctionExpression) CallExpression[callee.object.name="storage"][callee.property.name="get"]',
+          message:
+            'Read storage.get() inside plugin methods instead of a class field initializer so runtime pluginSettings toggles take effect without restarting the app.',
         },
       ],
     },
@@ -166,7 +189,7 @@ export default tseslint.config(
   },
   {
     files: ['**/*.{ts,tsx,mts,cts,js,cjs}'],
-    ignores: ['./plugins/*/*.ts', './plugins/multisrc/*/template.ts'],
+    ignores: ['plugins/*/*.ts', 'plugins/multisrc/*/template.ts'],
     rules: {
       'no-unused-vars': 'off',
       '@typescript-eslint/no-var-requires': 'off',
@@ -183,6 +206,10 @@ export default tseslint.config(
             {
               group: ['@/lib/fetch*'],
               message: 'Use @libs/fetch instead of @/lib/fetch',
+            },
+            {
+              group: ['@/lib/pluginError*'],
+              message: 'Use @libs/pluginError instead of @/lib/pluginError',
             },
           ],
         },

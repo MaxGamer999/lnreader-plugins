@@ -71,15 +71,6 @@
     }
   },
   {
-    "id": "meionovel",
-    "sourceSite": "https://meionovels.com/",
-    "sourceName": "MeioNovel",
-    "options": {
-      "useNewChapterEndpoint": true,
-      "lang": "Indonesian"
-    }
-  },
-  {
     "id": "webnovelover",
     "sourceSite": "https://www.webnovelover.com/",
     "sourceName": "WebNovelLover",
@@ -94,14 +85,6 @@
     "sourceName": "WBNovel",
     "options": {
       "lang": "Indonesian"
-    }
-  },
-  {
-    "id": "wuxiaworld.site",
-    "sourceSite": "https://wuxiaworld.site/",
-    "sourceName": "WuxiaWorld.Site",
-    "options": {
-      "useNewChapterEndpoint": true
     }
   },
   {
@@ -137,7 +120,8 @@
     "options": {
       "useNewChapterEndpoint": true,
       "lang": "Arabic",
-      "customJs": "chapterText.find('span[style*=\"opacity: 0; position: fixed;\"],[role=\"presentation\"]').remove();"
+      "versionIncrements": 1,
+      "customJs": "chapterText.find('style,script,[inert],[data-nosnippet],[data-nhv-reader-promo]').remove();chapterText.find('span[style*=\"opacity: 0; position: fixed;\"],[role=\"presentation\"]').remove();"
     }
   },
   {
@@ -221,7 +205,8 @@
     "sourceSite": "https://www.foxaholic.com/",
     "sourceName": "Foxaholic",
     "options": {
-      "useNewChapterEndpoint": true
+      "useNewChapterEndpoint": true,
+      "resolveCoverDataUri": true
     }
   },
   {
@@ -230,16 +215,6 @@
     "sourceName": "Nitro Manga",
     "options": {
       "useNewChapterEndpoint": true
-    }
-  },
-  {
-    "id": "kiniga",
-    "sourceSite": "https://kiniga.com/",
-    "sourceName": "Kiniga",
-    "options": {
-      "lang": "Portuguese",
-      "down": true,
-      "downSince": 1768289212949
     }
   },
   {
@@ -285,15 +260,6 @@
     }
   },
   {
-    "id": "worldnovel",
-    "sourceSite": "https://world-novel.fr/",
-    "sourceName": "WorldNovel",
-    "options": {
-      "useNewChapterEndpoint": true,
-      "lang": "French"
-    }
-  },
-  {
     "id": "hiraethtranslation",
     "sourceSite": "https://hiraethtranslation.com/",
     "sourceName": "Hiraeth Translation",
@@ -316,7 +282,8 @@
     "sourceName": "Azora",
     "options": {
       "useNewChapterEndpoint": true,
-      "lang": "Arabic"
+      "lang": "Arabic",
+      "down": true
     }
   },
   {
@@ -407,13 +374,11 @@
   },
   {
     "id": "bellereservoir",
-    "sourceSite": "https://bellereservoir.com/",
-    "sourceName": "Belle Reservoir",
+    "sourceSite": "https://bellerepository.com/",
+    "sourceName": "Belle Repository",
     "options": {
       "useNewChapterEndpoint": true,
-      "lang": "English",
-      "down": true,
-      "downSince": 1777153113000
+      "lang": "English"
     }
   },
   {
@@ -552,15 +517,6 @@
     }
   },
   {
-    "id": "WebNovelTraslation",
-    "sourceSite": "https://webnoveltranslations.com/",
-    "sourceName": "Web Novel Translation",
-    "options": {
-      "lang": "English",
-      "useNewChapterEndpoint": true
-    }
-  },
-  {
     "id": "AnimesHoy12",
     "sourceSite": "https://animeshoy12.com/",
     "sourceName": "AnimesHoy12",
@@ -590,29 +546,11 @@
     }
   },
   {
-    "id": "dragonholic",
-    "sourceSite": "https://dragonholic.com/",
-    "sourceName": "Dragonholic",
-    "options": {
-      "lang": "English",
-      "useNewChapterEndpoint": true
-    }
-  },
-  {
     "id": "etudetranslations",
     "sourceSite": "https://etudetranslations.com/",
     "sourceName": "Etude Translations",
     "options": {
       "lang": "English",
-      "useNewChapterEndpoint": true
-    }
-  },
-  {
-    "id": "massnovel",
-    "sourceSite": "https://massnovel.fr/",
-    "sourceName": "MassNovel",
-    "options": {
-      "lang": "French",
       "useNewChapterEndpoint": true
     }
   },
@@ -648,8 +586,7 @@
     "sourceName": "BoxNovel",
     "options": {
       "lang": "English",
-      "useNewChapterEndpoint": true,
-      "versionIncrements": 2
+      "useNewChapterEndpoint": true
     }
   },
   {
@@ -671,18 +608,29 @@
     }
   },
   {
-    "id": "hangulplanet",
-    "sourceSite": "https://hangulplanet.com/",
-    "sourceName": "HangulPlanet",
-    "options": {
-      "useNewChapterEndpoint": true
-    }
-  },
-  {
     "id": "lovelyblossoms",
     "sourceSite": "https://lovelyblossoms.com/",
     "sourceName": "Lovelyblossoms",
     "options": {
+      "useNewChapterEndpoint": true,
+      "browserHeaders": true
+    }
+  },
+  {
+    "id": "tangerinearchive",
+    "sourceSite": "https://tangerinearchive.com/",
+    "sourceName": "Tangerine Archive",
+    "options": {
+      "lang": "English",
+      "useNewChapterEndpoint": true
+    }
+  },
+  {
+    "id": "anslid",
+    "sourceSite": "https://anslid.com/",
+    "sourceName": "Anslid",
+    "options": {
+      "lang": "Spanish",
       "useNewChapterEndpoint": true
     }
   }

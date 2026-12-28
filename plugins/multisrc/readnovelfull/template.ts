@@ -3,7 +3,109 @@ import { fetchApi, FetchInit } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters } from '@libs/filterInputs';
+import { storage } from '@libs/storage';
+import {
+  PluginError,
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  httpError,
+  isPluginError,
+  type PluginErrorCode,
+} from '@libs/pluginError';
 import { load } from 'cheerio';
+
+const NOT_FOUND_TITLE_REGEX =
+  /^(?:error\s*)?404\b|\b404\s*(?:error|not found|page not found)\b|\bpage not found\b/i;
+const RATE_LIMIT_REGEX =
+  /\b(?:you are being rate limited|too many requests)\b/i;
+const ALERT_RATE_LIMIT_REGEX =
+  /rate.?limit|too (?:many|fast)|wait\s+\d+|(?:every|in)\s+\d+\s*(?:sec|second|s\b)/i;
+const APP_STORE_URL_REGEX =
+  /^https?:\/\/(?:play\.google\.com|apps\.apple\.com)\//i;
+const TITLE_TAG_REGEX = /<title[^>]*>([^<]*)<\/title>/i;
+const IMG_TAG_REGEX = /<img\b/i;
+const SCRIPT_TAG_REGEX = /<script\b[^>]*>[\s\S]*?<\/script>/gi;
+const STYLE_TAG_REGEX = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
+const HTML_COMMENT_REGEX = /<!--[\s\S]*?-->/g;
+const HTML_TAG_REGEX = /<[^>]*>/g;
+const NBSP_ENTITY_REGEX = /&nbsp;/gi;
+const DOUBLE_QUOTE_REGEX = /"/g;
+const COLLAPSE_WS_REGEX = /\s+/g;
+const WORD_START_REGEX = /\b\w/g;
+const DIGITS_REGEX = /\d+/;
+const TOTAL_CHAPTERS_REGEX = /totalChapters:\s*(\d+)/;
+const SOURCE_ID_REGEX = /sourceid=(\d+)/;
+const ALERT_CALL_REGEX = /alert\((.*?)\)/;
+const QUOTED_STRING_REGEX = /^(['"])(.*)\1$/;
+
+const NOVEL_STATUS_MAP: Record<string, string> = {
+  ongoing: NovelStatus.Ongoing,
+  hiatus: NovelStatus.OnHiatus,
+  dropped: NovelStatus.Cancelled,
+  cancelled: NovelStatus.Cancelled,
+  completed: NovelStatus.Completed,
+};
+
+enum ParsingState {
+  Idle,
+  Info,
+  Cover,
+  Author,
+  Genres,
+  Status,
+  Hidden,
+  Summary,
+  Stopped,
+  Chapter,
+  ChapterList,
+  NovelName,
+  NovelList,
+}
+
+const SPAN_TITLE_STATE: Record<string, ParsingState> = {
+  Genre: ParsingState.Genres,
+  Author: ParsingState.Author,
+  Status: ParsingState.Status,
+};
+
+const pickCoverAttr = (attribs: Record<string, string>): string | undefined => {
+  const a = attribs['data-src'];
+  if (a && !a.startsWith('data:')) return a;
+  const b = attribs['data-cfsrc'];
+  if (b && !b.startsWith('data:')) return b;
+  const c = attribs['data-original'];
+  if (c && !c.startsWith('data:')) return c;
+  const d = attribs.src;
+  if (d && !d.startsWith('data:')) return d;
+  return undefined;
+};
+
+const escapeMap: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+  '\xA0': '&nbsp;',
+  '\u200C': '',
+};
+const escapeHtmlRegex = /[&<>"'\xA0\u200C]/g;
+const escapeHtml = (text: string) =>
+  text.replace(escapeHtmlRegex, char => escapeMap[char]);
+
+type ChapterOptionJsonItem = {
+  chapter_id?: string;
+  chapter_name?: string;
+  url?: string;
+  premium?: boolean;
+  platinum?: boolean;
+};
+
+type ChapterOptionJsonResponse = {
+  success?: boolean;
+  chapters?: ChapterOptionJsonItem[];
+};
 
 type ReadNovelFullOptions = {
   lang?: string;
@@ -12,6 +114,9 @@ type ReadNovelFullOptions = {
   searchPage: string;
   chapterListing?: string;
   chapterParam?: string;
+  chapterFormat?: 'json';
+  hasLocked?: boolean;
+  stripClasses?: string[];
   pageParam?: string;
   novelListing?: string;
   typeParam?: string;
@@ -26,6 +131,8 @@ type ReadNovelFullOptions = {
   pageAsPath?: boolean;
   customJs?: string;
   chapterListPaginated?: boolean;
+  imageReferer?: boolean;
+  listClass?: string;
 };
 
 export type ReadNovelFullMetadata = {
@@ -44,6 +151,16 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
   version: string;
   options: ReadNovelFullOptions;
   filters?: Filters | undefined;
+  pluginSettings?: Record<
+    string,
+    {
+      value: boolean;
+      label: string;
+      type: 'Switch';
+    }
+  >;
+  imageRequestInit?: Plugin.ImageRequestInit;
+  private lastPage: { no: number; paths: string[] } | null = null;
 
   constructor(metadata: ReadNovelFullMetadata) {
     this.id = metadata.id;
@@ -51,22 +168,214 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     this.icon = `multisrc/readnovelfull/${metadata.id.toLowerCase()}/icon.png`;
     this.site = metadata.sourceSite;
     const versionIncrements = metadata.options?.versionIncrements || 0;
-    this.version = `2.2.${1 + versionIncrements}`;
+    this.version = `2.4.${versionIncrements}`;
     this.options = metadata.options;
     this.filters = metadata.filters;
+    if (this.options?.hasLocked) {
+      this.pluginSettings = {
+        hideLocked: {
+          value: false,
+          label: 'Hide locked chapters',
+          type: 'Switch',
+        },
+      };
+    }
+    if (this.options?.imageReferer) {
+      this.imageRequestInit = {
+        headers: {
+          'Referer': this.site,
+        },
+      };
+    }
   }
 
   lastSearch: number | null = null;
   searchInterval = 3400;
 
+  private resolvePath(href: string): string {
+    if (href.startsWith('/')) return href.substring(1);
+    if (href.startsWith('http')) {
+      const schemeEnd = href.indexOf('://');
+      if (schemeEnd !== -1) {
+        const authorityStart = schemeEnd + 3;
+        let pathEnd = href.length;
+        const queryIdx = href.indexOf('?', authorityStart);
+        if (queryIdx !== -1 && queryIdx < pathEnd) pathEnd = queryIdx;
+        const hashIdx = href.indexOf('#', authorityStart);
+        if (hashIdx !== -1 && hashIdx < pathEnd) pathEnd = hashIdx;
+        const pathStart = href.indexOf('/', authorityStart);
+        if (pathStart === -1 || pathStart >= pathEnd) return '';
+        return href.slice(pathStart + 1, pathEnd);
+      }
+    }
+    return href;
+  }
+
+  private resolveCover(cover?: string): string | undefined {
+    if (!cover) return undefined;
+    return cover.startsWith('http') ? cover : new URL(cover, this.site).href;
+  }
+
   async sleep(ms: number) {
     return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  private throwIfErrorPage(
+    html: string,
+    url: string,
+    notFoundCode?: PluginErrorCode,
+  ): void {
+    if (notFoundCode) {
+      const titleMatch = html.match(TITLE_TAG_REGEX);
+      const title = titleMatch ? titleMatch[1].trim() : '';
+      if (title && NOT_FOUND_TITLE_REGEX.test(title)) {
+        throw createPluginError(notFoundCode, { status: 404, url });
+      }
+    }
+    if (RATE_LIMIT_REGEX.test(html)) {
+      throw createPluginError(PluginError.RateLimited, { status: 429, url });
+    }
+  }
+
+  private hasReadableContent(html: string): boolean {
+    if (IMG_TAG_REGEX.test(html)) return true;
+    return (
+      html
+        .replace(SCRIPT_TAG_REGEX, '')
+        .replace(STYLE_TAG_REGEX, '')
+        .replace(HTML_COMMENT_REGEX, '')
+        .replace(HTML_TAG_REGEX, '')
+        .replace(NBSP_ENTITY_REGEX, ' ')
+        .trim().length > 0
+    );
+  }
+
+  private checkAppStoreRedirect(responseUrl?: string): void {
+    if (responseUrl && APP_STORE_URL_REGEX.test(responseUrl)) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        message:
+          'Site redirected to an app store; content is unavailable on the web.',
+        url: responseUrl,
+      });
+    }
+  }
+
+  private async fetchText(
+    url: string,
+    options?: {
+      fetchInit?: FetchInit;
+      notFoundCode?: PluginErrorCode;
+      allowNotFound?: boolean;
+    },
+  ): Promise<{ body: string; url: string; notFound: boolean }> {
+    const response = await fetchApi(url, options?.fetchInit);
+    if (options?.allowNotFound && response.status === 404) {
+      return { body: '', url: response.url || url, notFound: true };
+    }
+    checkResponse(response, { notFoundCode: options?.notFoundCode });
+    const responseUrl = response.url || url;
+    this.checkAppStoreRedirect(responseUrl);
+    const body = await response.text();
+    assertNoChallenge(body, url, response.url);
+    return { body, url: responseUrl, notFound: false };
+  }
+
+  private shouldHideLocked(): boolean {
+    if (!this.options.hasLocked) return false;
+    const raw = storage.get('hideLocked');
+    return raw === true || raw === 'true';
+  }
+
+  private parseJsonObject(
+    body: string,
+    responseUrl: string,
+  ): Record<string, unknown> {
+    let json: unknown = null;
+    try {
+      json = JSON.parse(body);
+    } catch {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
+    }
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
+    }
+    return json as Record<string, unknown>;
+  }
+
+  private parseChapterOptionJson(
+    body: string,
+    responseUrl: string,
+    hideLocked: boolean,
+  ): Plugin.ChapterItem[] {
+    const payload = this.parseJsonObject(
+      body,
+      responseUrl,
+    ) as ChapterOptionJsonResponse;
+    if (payload.success === false || !Array.isArray(payload.chapters)) {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
+    }
+    const chapters: Plugin.ChapterItem[] = [];
+    for (const item of payload.chapters) {
+      if (!item || typeof item !== 'object') continue;
+      const rawName = item.chapter_name?.trim();
+      const rawUrl = item.url?.trim();
+      if (!rawName || !rawUrl) continue;
+      const isLocked = Boolean(item.premium || item.platinum);
+      if (isLocked && hideLocked) continue;
+      chapters.push({
+        name: isLocked ? `🔒 ${rawName}` : rawName,
+        path: this.resolvePath(rawUrl),
+        releaseTime: null,
+      });
+    }
+    return chapters;
+  }
+
+  private parseAjaxJson(
+    body: string,
+    responseUrl: string,
+  ): { html: string; totalPage?: unknown } {
+    const json = this.parseJsonObject(body, responseUrl);
+    if (typeof json.html !== 'string') {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
+    }
+    return json as { html: string; totalPage?: unknown };
   }
 
   parseNovels(html: string) {
     const novels: Plugin.NovelItem[] = [];
     let tempNovel: Partial<Plugin.NovelItem> = {};
     let depth: number;
+
+    const { listClass } = this.options;
+    const isListStart = (cls?: string) => {
+      if (!cls) return false;
+      if (listClass) {
+        return (
+          cls === listClass ||
+          cls.startsWith(listClass + ' ') ||
+          cls.endsWith(' ' + listClass) ||
+          cls.includes(' ' + listClass + ' ')
+        );
+      }
+      return cls.includes('archive') || cls === 'col-content'; // legacy behaviour
+    };
 
     const stateStack: ParsingState[] = [ParsingState.Idle];
     const currentState = () => stateStack[stateStack.length - 1];
@@ -78,8 +387,8 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       onopentag: (name, attribs) => {
         const state = currentState();
         if (
-          attribs.class?.includes('archive') ||
-          attribs.class === 'col-content'
+          isListStart(attribs.class) &&
+          (!listClass || state === ParsingState.Idle)
         ) {
           pushState(ParsingState.NovelList);
           depth = 0;
@@ -94,9 +403,10 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         switch (name) {
           case 'img':
             {
-              const cover = attribs['data-src'] || attribs.src;
-              if (cover) {
-                tempNovel.cover = new URL(cover, this.site).href;
+              const cover = pickCoverAttr(attribs);
+              const resolvedCover = this.resolveCover(cover);
+              if (resolvedCover) {
+                tempNovel.cover = resolvedCover;
               }
             }
             break;
@@ -109,7 +419,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             if (state === ParsingState.NovelName) {
               const href = attribs.href;
               if (href) {
-                tempNovel.path = new URL(href, this.site).pathname.substring(1);
+                tempNovel.path = this.resolvePath(href);
                 tempNovel.name = attribs.title;
               }
             }
@@ -126,7 +436,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         const state = currentState();
         if (name === 'a' && state === ParsingState.NovelName) {
           if (tempNovel.name && tempNovel.path) {
-            novels.push({ ...tempNovel } as Plugin.NovelItem);
+            novels.push(tempNovel as Plugin.NovelItem);
           }
           tempNovel = {};
           popState();
@@ -173,7 +483,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       onclosetag: name => {
         if (name === 'a' && inChapter) {
           if (tempChapter.name && tempChapter.path) {
-            chapters.push({ ...tempChapter } as Plugin.ChapterItem);
+            chapters.push(tempChapter as Plugin.ChapterItem);
           }
           tempChapter = {};
           inChapter = false;
@@ -198,12 +508,8 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       pageSize,
       rateLimitState,
     );
-    if (!first) {
-      return [];
-    }
 
     const allChapters: Plugin.ChapterItem[] = [...first.chapters];
-    let fetchedPages = 1;
 
     if (first.totalPages > 1) {
       for (let page = 2; page <= first.totalPages; page++) {
@@ -213,10 +519,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           pageSize,
           rateLimitState,
         );
-        if (result) {
-          allChapters.push(...result.chapters);
-          fetchedPages++;
-        }
+        allChapters.push(...result.chapters);
       }
     }
 
@@ -228,9 +531,10 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     page: number,
     pageSize: number,
     rateLimitState: { backoffUntil: number },
-  ): Promise<{ totalPages: number; chapters: Plugin.ChapterItem[] } | null> {
+  ): Promise<{ totalPages: number; chapters: Plugin.ChapterItem[] }> {
     const url = `${this.site}${novelPath}?ajax=chapters&page=${page}&pageSize=${pageSize}`;
     const maxAttempts = 3;
+    let lastError: Error | undefined;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       // Wait out any rate-limit cooldown before sending.
@@ -241,35 +545,68 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
       try {
         const result = await fetchApi(url);
+        const responseUrl = result.url || url;
         if (result.ok) {
-          const json = await result.json();
+          this.checkAppStoreRedirect(responseUrl);
+          const body = await result.text();
+          assertNoChallenge(body, url, result.url);
+          const json = this.parseAjaxJson(body, responseUrl);
           const chapters = this.parseChapterListFragment(
-            json.html || '',
+            json.html,
             (page - 1) * pageSize,
           );
-          await this.sleep(150); // pacing delay — confirmed safe (zero 429s) across multiple runs/novels
-          return { totalPages: json.totalPage || 1, chapters };
+          const totalPages = Number(json.totalPage) || 1;
+          if (page < totalPages) {
+            await this.sleep(150); // pacing delay — confirmed safe (zero 429s) across multiple runs/novels
+          }
+          return {
+            totalPages,
+            chapters,
+          };
         }
 
+        if (
+          result.status === 401 ||
+          result.status === 403 ||
+          result.status === 404
+        ) {
+          checkResponse(result, { notFoundCode: PluginError.NovelNotFound });
+        }
+
+        lastError = httpError(result.status, undefined, responseUrl);
+
         if (result.status === 429) {
-          const retryAfterHeader = result.headers?.get?.('Retry-After');
-          const retryAfterMs = retryAfterHeader
-            ? Number(retryAfterHeader) * 1000
-            : 3000 * (attempt + 1); // fallback: 3s, 6s, 9s
-          const cooldownUntil = Date.now() + retryAfterMs;
-          // Only extend the cooldown, never shorten it
-          if (cooldownUntil > rateLimitState.backoffUntil) {
-            rateLimitState.backoffUntil = cooldownUntil;
+          if (attempt < maxAttempts - 1) {
+            const retryAfterHeader = result.headers?.get?.('Retry-After');
+            const parsed = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+            const retryAfterMs =
+              Number.isFinite(parsed) && parsed > 0
+                ? parsed * 1000
+                : 3000 * (attempt + 1); // fallback: 3s, 6s, 9s
+            const cooldownUntil = Date.now() + retryAfterMs;
+            // Only extend the cooldown, never shorten it
+            if (cooldownUntil > rateLimitState.backoffUntil) {
+              rateLimitState.backoffUntil = cooldownUntil;
+            }
           }
-        } else {
+        } else if (attempt < maxAttempts - 1) {
           await this.sleep(800 * (attempt + 1));
         }
       } catch (err) {
-        await this.sleep(800 * (attempt + 1));
+        if (isPluginError(err)) {
+          throw err;
+        }
+        lastError = createPluginError(PluginError.NetworkError, {
+          message: err instanceof Error ? err.message : undefined,
+          url,
+        });
+        if (attempt < maxAttempts - 1) {
+          await this.sleep(800 * (attempt + 1));
+        }
       }
     }
 
-    return null;
+    throw lastError ?? createPluginError(PluginError.NetworkError, { url });
   }
   // ============================================================================================
 
@@ -345,20 +682,33 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       }
     }
 
-    const result = await fetchApi(url);
-    if (!result.ok) {
-      throw new Error(
-        `Could not reach site (${result.status}: ${result.statusText}) try to open in webview.`,
-      );
+    const { body: html, url: responseUrl } = await this.fetchText(url);
+    const novels = this.parseNovels(html);
+    if (novels.length === 0) {
+      this.throwIfErrorPage(html, responseUrl, PluginError.NotFound);
     }
-    const html = await result.text();
-    return this.parseNovels(html);
+    const paths = novels.map(n => n.path);
+
+    // If the previous and current page share the same novel items then return []
+    const prev = this.lastPage;
+    if (
+      prev &&
+      pageNo > prev.no &&
+      prev.paths.length === paths.length &&
+      prev.paths.every((p, i) => p === paths[i])
+    ) {
+      return [];
+    }
+
+    this.lastPage = { no: pageNo, paths };
+    return novels;
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = this.site + novelPath;
-    const result = await fetchApi(url);
-    const body = await result.text();
+    const { body, url: responseUrl } = await this.fetchText(url, {
+      notFoundCode: PluginError.NovelNotFound,
+    });
 
     const novel: Partial<Plugin.SourceNovel> = {
       path: novelPath,
@@ -415,11 +765,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             break;
           case 'img':
             if (state === ParsingState.Cover) {
-              const cover =
-                attribs.src ?? attribs['data-cfsrc'] ?? attribs['data-src'];
+              const cover = pickCoverAttr(attribs);
               const name = attribs.title;
-              if (cover) {
-                novel.cover = new URL(cover, this.site).href;
+              const resolvedCover = this.resolveCover(cover);
+              if (resolvedCover) {
+                novel.cover = resolvedCover;
               }
               if (name) {
                 novel.name = name;
@@ -435,12 +785,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             break;
           case 'span':
             if (state === ParsingState.Cover && attribs.title) {
-              const newState = {
-                'Genre': ParsingState.Genres,
-                'Author': ParsingState.Author,
-                'Status': ParsingState.Status,
-              }[attribs.title];
-
+              const newState = SPAN_TITLE_STATE[attribs.title];
               if (newState) pushState(newState);
             }
             if (attribs.class?.includes('disqus')) {
@@ -484,10 +829,13 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       },
 
       ontext: data => {
+        const state = currentState();
+        if (state === ParsingState.Idle) return;
+
         const text = data.trim();
         if (!text) return;
 
-        switch (currentState()) {
+        switch (state) {
           case ParsingState.NovelName:
             novel.name = (novel.name || '') + text;
             break;
@@ -506,12 +854,16 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           case ParsingState.Status:
             statusParts.push(text);
             break;
-          case ParsingState.Hidden:
+          case ParsingState.Hidden: {
             if (text.includes('window.chapterPagination')) {
-              totalChapter = Number(text.match(/totalChapters:\s*(\d+)/)![1])!;
+              const totalMatch = text.match(TOTAL_CHAPTERS_REGEX);
+              if (totalMatch) totalChapter = Number(totalMatch[1]);
             } else if (text.includes('sourceid')) {
-              novelId = text.match(/sourceid=(\d+)/)![1]!;
+              const sourceMatch = text.match(SOURCE_ID_REGEX);
+              if (sourceMatch) novelId = sourceMatch[1];
             }
+            break;
+          }
         }
       },
 
@@ -543,7 +895,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           case 'a':
             if (state === ParsingState.Chapter) {
               if (tempChapter.name && tempChapter.path) {
-                chapters.push({ ...tempChapter } as Plugin.ChapterItem);
+                chapters.push(tempChapter as Plugin.ChapterItem);
               }
               tempChapter = {};
               popState();
@@ -572,55 +924,87 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
       onend: () => {
         if (infoParts.length) {
-          infoParts
-            .join('')
-            .split('\n')
-            .map(line => line.trim())
-            .filter(line => line.includes(':'))
-            .forEach(line => {
-              const parts = line.split(':');
-              const detailName = parts[0].trim().toLowerCase();
-              const detail = parts[1]
+          // Split into lines by the '\n' tokens, keeping each line's
+          // text nodes separate: joining them first would glue
+          // multi-element values (e.g. genre chips) into one blob.
+          const lines: string[][] = [];
+          let currentLine: string[] = [];
+          for (const part of infoParts) {
+            if (part === '\n') {
+              lines.push(currentLine);
+              currentLine = [];
+            } else {
+              currentLine.push(part);
+            }
+          }
+          if (currentLine.length) lines.push(currentLine);
+
+          lines.forEach(tokens => {
+            const line = tokens.join('').trim();
+            if (!line.includes(':')) return;
+            const colonIdx = line.indexOf(':');
+            const detailName = line.slice(0, colonIdx).trim().toLowerCase();
+            const rest = line.slice(colonIdx + 1);
+
+            let detail: string;
+            if (detailName === 'genre') {
+              // Genre chips arrive as separate text nodes; keep them
+              // as separate items instead of gluing them together.
+              const labelIdx = tokens.findIndex(t => t.includes(':'));
+              const labelToken = tokens[labelIdx] ?? '';
+              const labelRest = labelToken
+                .slice(labelToken.indexOf(':') + 1)
+                .trim();
+              const items = [
+                ...(labelRest
+                  ? labelRest
+                      .split(',')
+                      .map(g => g.trim())
+                      .filter(Boolean)
+                  : []),
+                ...tokens
+                  .slice(labelIdx + 1)
+                  .map(t => t.trim())
+                  .filter(Boolean),
+              ];
+              detail = items.join(', ');
+            } else {
+              detail = rest
                 .split(',')
                 .map(g => g.trim())
                 .join(', ');
+            }
 
-              switch (detailName) {
-                case 'author':
-                  novel.author = detail;
-                  break;
-                case 'genre':
-                  novel.genres = detail;
-                  break;
-                case 'status':
-                  {
-                    const map: Record<string, string> = {
-                      ongoing: NovelStatus.Ongoing,
-                      hiatus: NovelStatus.OnHiatus,
-                      dropped: NovelStatus.Cancelled,
-                      cancelled: NovelStatus.Cancelled,
-                      completed: NovelStatus.Completed,
-                    };
-                    novel.status =
-                      map[detail.toLowerCase()] ?? NovelStatus.Unknown;
-                  }
-                  break;
-                default:
-                  return;
-              }
-            });
+            switch (detailName) {
+              case 'author':
+                novel.author = detail;
+                break;
+              case 'genre':
+                novel.genres = detail;
+                break;
+              case 'status':
+                novel.status =
+                  NOVEL_STATUS_MAP[detail.toLowerCase()] ?? NovelStatus.Unknown;
+                break;
+              default:
+                return;
+            }
+          });
 
           if (!novelId) {
-            const idMatch = novelPath.match(/\d+/);
+            const idMatch = novelPath.match(DIGITS_REGEX);
             novelId = idMatch ? idMatch[0] : null;
           }
         } else {
-          novel.genres = genreArray.join('').trim();
+          novel.genres = genreArray
+            .map(g => g.trim())
+            .filter(Boolean)
+            .join(', ');
           novel.author = authorParts.join('').trim();
           novel.status = statusParts
             .join('')
             .toLowerCase()
-            .replace(/\b\w/g, char => char.toUpperCase());
+            .replace(WORD_START_REGEX, char => char.toUpperCase());
         }
         novel.summary = summaryParts.join('\n\n').trim();
       },
@@ -628,6 +1012,15 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
     parser.write(body);
     parser.end();
+
+    if (!novel.name && chapters.length === 0) {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      if (!novel.cover && !novel.summary) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          url: responseUrl,
+        });
+      }
+    }
 
     if (this.options.chapterListPaginated) {
       novel.chapters = await this.fetchAllChaptersViaJsonAjax(novelPath);
@@ -638,6 +1031,9 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         this.options.chapterListing || 'ajax/chapter-archive';
       const ajaxParam = this.options.chapterParam || 'novelId';
       const params = new URLSearchParams({ [ajaxParam]: novelId });
+      if (this.options.chapterFormat) {
+        params.set('format', this.options.chapterFormat);
+      }
 
       let chaptersUrl: string;
       let fetchOptions: FetchInit | undefined;
@@ -656,23 +1052,32 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         };
       } else {
         chaptersUrl = `${this.site}${chapterListing}?${params.toString()}`;
+        if (this.options.chapterFormat === 'json') {
+          fetchOptions = {
+            headers: {
+              Accept: 'application/json',
+            },
+          };
+        }
       }
 
-      const ajaxResult = await fetchApi(chaptersUrl, fetchOptions);
-      if (!ajaxResult.ok) {
-        console.error(`Failed to fetch chapters: ${ajaxResult.status}`);
-        novel.chapters = [];
+      const { body: ajaxBody, url: ajaxResponseUrl } = await this.fetchText(
+        chaptersUrl,
+        { fetchInit: fetchOptions, notFoundCode: PluginError.NovelNotFound },
+      );
+      const trimmedAjax = ajaxBody.trim();
+
+      if (this.options.chapterFormat === 'json') {
+        novel.chapters = this.parseChapterOptionJson(
+          trimmedAjax,
+          ajaxResponseUrl,
+          this.shouldHideLocked(),
+        );
       } else {
-        const ajaxBody = await ajaxResult.text();
-        let ajaxHtml = ajaxBody;
-        try {
-          const json = JSON.parse(ajaxBody);
-          if (typeof json.html === 'string') {
-            ajaxHtml = json.html;
-          }
-        } catch {
-          // eslint
-        }
+        const ajaxHtml =
+          trimmedAjax.startsWith('{') || trimmedAjax.startsWith('[')
+            ? this.parseAjaxJson(trimmedAjax, ajaxResponseUrl).html
+            : ajaxBody;
         const ajaxChapters: Plugin.ChapterItem[] = [];
         let tempAjaxChapter: Partial<Plugin.ChapterItem> = {};
 
@@ -692,22 +1097,21 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             }
 
             if (chapterHref !== undefined) {
-              const path = chapterHref.startsWith('/')
-                ? chapterHref.slice(1)
-                : chapterHref.replace(this.site + '/', '');
-              tempAjaxChapter.path = path;
+              tempAjaxChapter.path = this.resolvePath(chapterHref);
               tempAjaxChapter.name = initialName;
             }
           },
 
           ontext: data => {
-            const text = data.trim();
             if (
-              currentState() === ParsingState.Chapter &&
-              !tempAjaxChapter.name &&
-              text
+              currentState() !== ParsingState.Chapter ||
+              tempAjaxChapter.name
             ) {
-              tempAjaxChapter.name += text;
+              return;
+            }
+            const text = data.trim();
+            if (text) {
+              tempAjaxChapter.name = text;
             }
           },
 
@@ -719,9 +1123,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
               if (tempAjaxChapter.name && tempAjaxChapter.path) {
                 tempAjaxChapter.name = tempAjaxChapter.name.trim();
                 tempAjaxChapter.releaseTime = null;
-                ajaxChapters.push({
-                  ...tempAjaxChapter,
-                } as Plugin.ChapterItem);
+                ajaxChapters.push(tempAjaxChapter as Plugin.ChapterItem);
               }
               tempAjaxChapter = {};
               popState();
@@ -731,6 +1133,19 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
         ajaxParser.write(ajaxHtml);
         ajaxParser.end();
+        if (ajaxChapters.length === 0) {
+          this.throwIfErrorPage(
+            ajaxHtml,
+            ajaxResponseUrl,
+            PluginError.NovelNotFound,
+          );
+          if (totalChapter && totalChapter > 0) {
+            throw createPluginError(PluginError.InvalidResponse, {
+              message: `Source reported ${totalChapter} chapters but returned none.`,
+              url: ajaxResponseUrl,
+            });
+          }
+        }
         novel.chapters = ajaxChapters;
       }
     }
@@ -739,8 +1154,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const response = await fetchApi(this.site + chapterPath);
-    let html = await response.text();
+    const url = this.site + chapterPath;
+    const { body: rawHtml, url: responseUrl } = await this.fetchText(url, {
+      notFoundCode: PluginError.ChapterNotFound,
+    });
+    let html = rawHtml;
     if (this.options?.customJs) {
       try {
         const $ = load(html);
@@ -752,6 +1170,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       }
     }
 
+    const stripClasses = this.options.stripClasses;
     let depth: number;
     let depthHide: number;
     const chapterHtml: string[] = [];
@@ -764,24 +1183,12 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     const popState = () =>
       stateStack.length > 1 ? stateStack.pop() : currentState();
 
-    const escapeMap: Record<string, string> = {
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
-      "'": '&#39;',
-      ' ': '&nbsp;',
-      '\u200C': '', // this is probably a breaking change, report if paragraphs look weird
-    };
-    const escapeHtml = (text: string) =>
-      text.replace(/[&<>"'\xA0\u200C]/g, char => escapeMap[char]);
-
     const parser = new Parser({
       onopentag(name, attribs) {
         const state = currentState();
-        const attrib = attribs.class?.trim();
         switch (state) {
-          case ParsingState.Idle:
+          case ParsingState.Idle: {
+            const attrib = attribs.class?.trim();
             if (
               attrib === 'txt' ||
               attribs.id === 'chr-content' ||
@@ -791,27 +1198,32 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
               depth = 0;
             }
             break;
-          case ParsingState.Chapter:
-            if (name === 'sub' || name === 'iframe') {
+          }
+          case ParsingState.Chapter: {
+            const attrib = attribs.class?.trim();
+            const isHiddenDiv =
+              name === 'div' &&
+              !!attrib &&
+              (attrib.includes('unlock-buttons') || attrib.includes('ads'));
+            const isStrippedClass =
+              !!stripClasses &&
+              !!attrib &&
+              stripClasses.some(cls => attrib.includes(cls));
+            const shouldHide =
+              name === 'sub' ||
+              name === 'iframe' ||
+              isHiddenDiv ||
+              isStrippedClass;
+            if (shouldHide) {
               pushState(ParsingState.Hidden);
+              depthHide = 0;
             } else if (name === 'div') {
               depth++;
-              if (
-                attrib?.includes('unlock-buttons') ||
-                attrib?.includes('ads')
-              ) {
-                pushState(ParsingState.Hidden);
-                depthHide = 0;
-              }
             }
             break;
+          }
           case ParsingState.Hidden:
-            if (name === 'sub') {
-              // Allow nesting of hidden states if a sub is inside a div
-              pushState(ParsingState.Hidden);
-            } else if (name === 'div') {
-              depthHide++;
-            }
+            depthHide++;
             break;
           default:
             return;
@@ -822,31 +1234,38 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
           if (attrKeys.length === 0) {
             chapterHtml.push(`<${name}>`);
-          } else if (attrKeys.every(key => attribs[key].trim() === '')) {
-            // Handle tags with empty attributes as text content
-            // eg: novel/rising-up-from-a-nobleman-to-intergalactic-warlord/chapter-184
-            skipClosingTag = true;
-            currentTagToSkip = name;
-            const uppercaseName = name.replace(/\b\w/g, char =>
-              char.toUpperCase(),
-            );
-            chapterHtml.push(
-              escapeHtml(`<${uppercaseName} ${attrKeys.join(' ')}>`),
-            );
           } else {
-            // Normal tag with attributes
-            const attrString = attrKeys
-              .map(key => ` ${key}="${attribs[key].replace(/"/g, '&quot;')}"`)
-              .join('');
-            chapterHtml.push(`<${name}${attrString}>`);
+            let hasNonEmptyAttr = false;
+            let attrString = '';
+            for (const key of attrKeys) {
+              const val = attribs[key];
+              if (val.trim() !== '') {
+                hasNonEmptyAttr = true;
+              }
+              attrString += ` ${key}="${val.replace(DOUBLE_QUOTE_REGEX, '&quot;')}"`;
+            }
+
+            if (!hasNonEmptyAttr) {
+              // Handle tags with empty attributes as text content
+              // eg: novel/rising-up-from-a-nobleman-to-intergalactic-warlord/chapter-184
+              skipClosingTag = true;
+              currentTagToSkip = name;
+              const uppercaseName = name.replace(WORD_START_REGEX, char =>
+                char.toUpperCase(),
+              );
+              chapterHtml.push(
+                escapeHtml(`<${uppercaseName} ${attrKeys.join(' ')}>`),
+              );
+            } else {
+              chapterHtml.push(`<${name}${attrString}>`);
+            }
           }
         }
       },
 
       ontext(text) {
         if (currentState() === ParsingState.Chapter) {
-          const data = escapeHtml(text);
-          chapterHtml.push(data.trim().replace(/\s\s+/, ' '));
+          chapterHtml.push(escapeHtml(text).replace(COLLAPSE_WS_REGEX, ' '));
         }
       },
 
@@ -854,15 +1273,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         const state = currentState();
 
         if (state === ParsingState.Hidden) {
-          if (name === 'sub' || name === 'iframe') {
+          depthHide--;
+          if (depthHide < 0) {
             popState();
-          } else if (name === 'div') {
-            depthHide--;
-            if (depthHide < 0) {
-              popState();
-              depth--;
-            }
           }
+          return;
         }
 
         if (state !== ParsingState.Chapter) {
@@ -882,6 +1297,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           depth--;
           if (depth < 0) {
             pushState(ParsingState.Stopped);
+            parser.pause();
           }
         }
       },
@@ -890,7 +1306,14 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     parser.write(html);
     parser.end();
 
-    return chapterHtml.join('');
+    const content = chapterHtml.join('');
+    if (!this.hasReadableContent(content)) {
+      this.throwIfErrorPage(html, responseUrl, PluginError.ChapterNotFound);
+      throw createPluginError(PluginError.EmptyContent, {
+        url: responseUrl,
+      });
+    }
+    return content;
   }
 
   async searchNovels(
@@ -898,8 +1321,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     page: number,
   ): Promise<Plugin.NovelItem[]> {
     const now = Date.now();
-    if (this.lastSearch && now - this.lastSearch <= this.searchInterval) {
-      await this.sleep(this.searchInterval);
+    if (this.lastSearch) {
+      const elapsed = now - this.lastSearch;
+      if (elapsed < this.searchInterval) {
+        await this.sleep(this.searchInterval - elapsed);
+      }
     }
 
     const {
@@ -927,37 +1353,43 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         }
       : undefined;
 
-    const result = await fetchApi(url, fetchOptions);
-    this.lastSearch = Date.now();
+    let html: string;
+    let responseUrl: string;
+    try {
+      const res = await this.fetchText(url, {
+        fetchInit: fetchOptions,
+        allowNotFound: page > 1,
+      });
+      if (res.notFound) return [];
+      html = res.body;
+      responseUrl = res.url;
+    } finally {
+      this.lastSearch = Date.now();
+    }
 
-    if (!result.ok) {
-      throw new Error(
-        `Could not reach site ('${result.status}') try to open in webview.`,
+    // Check for alert error messages, ported over from cheerio
+    const rawAlert = html.match(ALERT_CALL_REGEX)?.[1]?.trim() || '';
+    const alertText = rawAlert.replace(QUOTED_STRING_REGEX, '$2').trim();
+    if (alertText) {
+      const isRateLimit = ALERT_RATE_LIMIT_REGEX.test(alertText);
+      throw createPluginError(
+        isRateLimit ? PluginError.RateLimited : PluginError.InvalidResponse,
+        {
+          status: isRateLimit ? 429 : undefined,
+          message: alertText,
+          url: responseUrl,
+        },
       );
     }
 
-    const html = await result.text();
-
-    // Check for alert error messages, ported over from cheerio TODO: confirm behaviour
-    const alertText = html.match(/alert\((.*?)\)/)?.[1] || '';
-    if (alertText) throw new Error(alertText);
-
-    return this.parseNovels(html);
+    const novels = this.parseNovels(html);
+    if (novels.length === 0) {
+      this.throwIfErrorPage(
+        html,
+        responseUrl,
+        page === 1 ? PluginError.NotFound : undefined,
+      );
+    }
+    return novels;
   }
-}
-
-enum ParsingState {
-  Idle,
-  Info,
-  Cover,
-  Author,
-  Genres,
-  Status,
-  Hidden,
-  Summary,
-  Stopped,
-  Chapter,
-  ChapterList,
-  NovelName,
-  NovelList,
 }

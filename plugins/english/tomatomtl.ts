@@ -9,7 +9,7 @@ class TomatoMTL implements Plugin.PluginBase {
   id = 'tomatomtl';
   name = 'TomatoMTL';
   site = 'https://tomatomtl.com';
-  version = '1.0.15';
+  version = '1.0.16';
   icon = 'src/en/tomatomtl/icon.png';
   // TomatoMTL uses browser storage for its catalogue cache. Keeping this flag
   // enabled also makes the source compatible with LNReader's web-backed flow.
@@ -35,7 +35,7 @@ class TomatoMTL implements Plugin.PluginBase {
     engine: {
       value: '',
       label:
-        'Translation engine. Leave empty or type 2 for TomatoMTL "Google Translate engine 2" (site default). Type 1 for "engine 1".',
+        'Translation engine. Leave empty or type 1 for the engine TomatoMTL itself uses (matches the site). Type 2 to use Google\'s other service instead.',
       type: 'Text' as const,
     },
     chunkSize: {
@@ -77,7 +77,7 @@ class TomatoMTL implements Plugin.PluginBase {
     'Lacking supplies? He directly empties a super-mall warehouse worth tens of billions! Uncomfortable living conditions? He builds a super-secure safe house comparable to a doomsday fortress. When the apocalypse arrives, while others freeze and would give up everything for a bite to eat, Zhang Yi lives even more comfortably than before the apocalypse.\n\n' +
     'Those who betrayed him in his previous life now beg him for help, but Zhang Yi has no intention of saving them.';
 
-  private readonly chapterTitleCacheKey = `tomatomtl.en.chapterTitles.${this.targetBookId}`;
+  private readonly chapterTitleCacheKey = `tomatomtl.en.chapterTitles.v2.${this.targetBookId}`;
   private readonly metadataCacheKey = `tomatomtl.en.metadata.${this.targetBookId}`;
   private readonly fanqieReleaseTimesCacheKey = `tomatomtl.fanqie.releaseTimes.${this.targetBookId}`;
 
@@ -547,7 +547,7 @@ class TomatoMTL implements Plugin.PluginBase {
 
   private readEngine(): 1 | 2 {
     const value = this.readSetting('engine').trim().toLowerCase();
-    return value === '1' || value === 'google1' || value === 'engine 1' ? 1 : 2;
+    return value === '2' || value === 'google' || value === 'engine 2' ? 2 : 1;
   }
 
   private readChunkSize(): number {
@@ -558,10 +558,11 @@ class TomatoMTL implements Plugin.PluginBase {
   }
 
   /**
-   * TomatoMTL's default engine on the website is "Google Translate engine 2"
-   * (the `google` option of its translator menu). It posts the text as a form
-   * to Google's translate_a/t endpoint and needs no API key. The answer is
-   * ["text"] or [["text","zh-CN"]].
+   * Alternative Google service (translate_a/t). Its wording differs from the
+   * TomatoMTL website, so it is used only when engine 2 is chosen in the
+   * settings, or as a fallback when engine 1 cannot be reached. It posts the
+   * text as a form and needs no API key. The answer is ["text"] or
+   * [["text","zh-CN"]].
    */
   private async translateEngine2(text: string, maxRetries = 3): Promise<string> {
     const response = await this.request(
@@ -731,7 +732,7 @@ class TomatoMTL implements Plugin.PluginBase {
     if (titles.every((title) => cached[title])) return titles.map((title) => cached[title]);
 
     if (!this.titleJob) {
-      this.titleJob = this.translateChapterTitles(titles, 180000).then(
+      this.titleJob = this.translateChapterTitles(titles, 600000).then(
         (result) => {
           this.titleJob = null;
           return result;
@@ -757,15 +758,14 @@ class TomatoMTL implements Plugin.PluginBase {
       .map((title, index) => (!cached[title] ? index : -1))
       .filter((index) => index >= 0);
 
-    // Engine 2 (the site default) needs no API key, so titles use it first.
-    // Engine 1 (translateHtml) is the fallback and also used when engine 1 is
-    // chosen in the settings. Titles go out in big batches, several at a time,
+    // Titles use the same engine as the chapters (engine 1 = translateHtml, as
+    // on the site) unless engine 2 is chosen in the settings. Titles go out in batches,
     // and the work stops after a time budget so opening the novel never hangs.
     // Whatever is not done yet stays Chinese and is finished on the next refresh.
     const engine2 = this.readEngine() === 2;
     const batchSize = engine2 ? 60 : 20;
-    const concurrency = engine2 ? 4 : 1;
-    const pauseMs = engine2 ? 300 : 1200;
+    const concurrency = engine2 ? 4 : 2;
+    const pauseMs = engine2 ? 300 : 600;
     const startedAt = Date.now();
     let engine1Failed = false;
 
@@ -1081,13 +1081,25 @@ class TomatoMTL implements Plugin.PluginBase {
 
     if (!input.trim()) return '';
 
-    if (this.readEngine() === 1) return this.translateText(input, maxRetries);
+    if (this.readEngine() === 2) {
+      try {
+        return await this.translateEngine2(input, maxRetries);
+      } catch {
+        return this.translateText(input, maxRetries);
+      }
+    }
 
+    // Engine 1 is what TomatoMTL's site uses: same text as the website. If it
+    // cannot be reached (for example the site's script is blocked), fall back
+    // to engine 2 so the chapter still opens.
     try {
-      return await this.translateEngine2(input, maxRetries);
-    } catch {
-      // Engine 2 failed (blocked or empty): fall back to engine 1.
-      return this.translateText(input, maxRetries);
+      return await this.translateText(input, maxRetries);
+    } catch (error) {
+      try {
+        return await this.translateEngine2(input, maxRetries);
+      } catch {
+        throw error;
+      }
     }
   }
 

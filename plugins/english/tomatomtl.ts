@@ -9,7 +9,7 @@ class TomatoMTL implements Plugin.PluginBase {
   id = 'tomatomtl';
   name = 'TomatoMTL';
   site = 'https://tomatomtl.com';
-  version = '1.0.13';
+  version = '1.0.15';
   icon = 'src/en/tomatomtl/icon.png';
   // TomatoMTL uses browser storage for its catalogue cache. Keeping this flag
   // enabled also makes the source compatible with LNReader's web-backed flow.
@@ -53,8 +53,17 @@ class TomatoMTL implements Plugin.PluginBase {
   private readonly builtInGlossary: Array<[string, string]> = [];
   private readonly builtInReplacements: Array<[string, string]> = [];
 
-  private chapterQueue: Promise<void> = Promise.resolve();
-  private lastChapterFinishedAt = 0;
+  // Chapter loads start at least 1.5 s apart, but a stuck one never blocks the rest.
+  private nextChapterAt = 0;
+  private chapterDeadlineMs = 90000;
+  private requestAttemptMs = 30000;
+  private titleWaitMs = 5000;
+  private botCheckUntil = 0;
+  private titleJob: Promise<string[]> | null = null;
+  private readonly botMessage =
+    'TomatoMTL is showing its "Making sure you\'re not a bot" check. Open this source in the WebView, wait for the check to finish, then try again.';
+  private readonly slowMessage =
+    'TomatoMTL did not answer in time. Check your connection, or open the source in the WebView in case the bot check is showing.';
   private tomatoGoogleHtmlKey: string | null = null;
   private tomatoGoogleContentKey: string | null = null;
   private tomatoGoogleKeyPromise: Promise<void> | null = null;
@@ -88,10 +97,14 @@ class TomatoMTL implements Plugin.PluginBase {
 
     for (let attempt = 0; attempt < retries; attempt++) {
       try {
-        const response = await fetchApi(url, {
-          credentials,
-          ...init,
-        });
+        const response = await this.deadline<Response>(
+          fetchApi(url, {
+            credentials,
+            ...init,
+          }),
+          this.requestAttemptMs,
+          'The connection timed out.',
+        );
         if (response.ok) return response;
 
         lastStatus = response.status;
@@ -196,10 +209,17 @@ class TomatoMTL implements Plugin.PluginBase {
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = this.absolute(novelPath);
-    const response = await this.request(url);
-    const html = await response.text();
-    const $ = parseHTML(html);
     const id = this.bookId(novelPath);
+    this.assertNoBotCheck();
+
+    // The chapter list loads while the novel page is being fetched.
+    const chaptersPromise = this.fetchChapters(id);
+    chaptersPromise.catch(() => undefined);
+
+    const response = await this.deadline(this.request(url, undefined, 3), 25000, this.slowMessage);
+    const html = await response.text();
+    this.detectBotCheck(html);
+    const $ = parseHTML(html);
 
     const rawTitle =
       this.jsonString(html, 'book_name') ??
@@ -215,7 +235,7 @@ class TomatoMTL implements Plugin.PluginBase {
       $('#book_cover').attr('src');
     const status = this.jsonString(html, 'last_chapter_title');
 
-    const chapters = await this.fetchChapters(id);
+    const chapters = await chaptersPromise;
 
     return {
       name: title,
@@ -329,13 +349,78 @@ class TomatoMTL implements Plugin.PluginBase {
     return releaseTimes[`order:${chapterNumber}`];
   }
 
+  /** Resolves with `fallback` if the promise fails or takes longer than `ms`. */
+  /** Rejects with `message` if the promise is still pending after `ms`. */
+  private deadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(message)), ms);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private assertNoBotCheck(): void {
+    if (Date.now() < this.botCheckUntil) throw new Error(this.botMessage);
+  }
+
+  /** The site's Anubis page comes back as a normal 200 web page, not as data. */
+  private detectBotCheck(text: string): void {
+    if (/Making sure you.?re not a bot/i.test(text.slice(0, 8000))) {
+      this.botCheckUntil = Date.now() + 15000;
+      throw new Error(this.botMessage);
+    }
+  }
+
+  private withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+    return new Promise<T>((resolve) => {
+      const timer = setTimeout(() => resolve(fallback), ms);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        () => {
+          clearTimeout(timer);
+          resolve(fallback);
+        },
+      );
+    });
+  }
+
   private async fetchChapters(bookId: string): Promise<Plugin.ChapterItem[]> {
-    const response = await this.request(this.absolute(`/catalog/${bookId}`));
+    // Release dates are a bonus: start them now and wait only a few seconds.
+    const releasePromise = this.withTimeout<Record<string, string>>(
+      this.fetchFanqieReleaseTimes(bookId),
+      2000,
+      {},
+    );
+
+    this.assertNoBotCheck();
+    const response = await this.deadline(
+      this.request(this.absolute(`/catalog/${bookId}`), undefined, 3),
+      25000,
+      this.slowMessage,
+    );
     if (!response.ok) {
       throw new Error(`TomatoMTL catalogue failed (HTTP ${response.status})`);
     }
 
-    const catalog = await response.json();
+    const body = await response.text();
+    this.detectBotCheck(body);
+    let catalog: any;
+    try {
+      catalog = JSON.parse(body);
+    } catch {
+      throw new Error('TomatoMTL sent an unreadable chapter list.');
+    }
     if (!Array.isArray(catalog)) {
       throw new Error('TomatoMTL returned an unexpected catalogue format.');
     }
@@ -343,7 +428,8 @@ class TomatoMTL implements Plugin.PluginBase {
     // Fetch the Fanqie timestamps before constructing the final chapter list.
     // The timestamp is mapped by Fanqie itemId first, then by exact title, and
     // finally by chapter number as a compatibility fallback.
-    const releaseTimes = await this.fetchFanqieReleaseTimes(bookId);
+    // Release dates are a bonus: never let a slow Fanqie reply hold up the page.
+    const releaseTimes = await releasePromise;
 
     const chapters: Plugin.ChapterItem[] = [];
     const seen = new Set<string>();
@@ -376,7 +462,7 @@ class TomatoMTL implements Plugin.PluginBase {
 
     if (bookId === this.targetBookId) {
       const titles = chapters.map((chapter) => chapter.name);
-      const translated = await this.translateChapterTitles(titles);
+      const translated = await this.translateChapterTitlesQuick(titles);
       for (let i = 0; i < chapters.length; i++) {
         chapters[i].name = translated[i] || chapters[i].name;
       }
@@ -635,7 +721,36 @@ class TomatoMTL implements Plugin.PluginBase {
     return [...left, ...right];
   }
 
-  private async translateChapterTitles(titles: string[]): Promise<string[]> {
+  /**
+   * Opening the novel must not wait for thousands of titles. Wait a few
+   * seconds, return whatever is translated so far, and let the rest finish in
+   * the background (progress is saved after every round).
+   */
+  private async translateChapterTitlesQuick(titles: string[]): Promise<string[]> {
+    const cached = this.readJsonStorage<Record<string, string>>(this.chapterTitleCacheKey, {});
+    if (titles.every((title) => cached[title])) return titles.map((title) => cached[title]);
+
+    if (!this.titleJob) {
+      this.titleJob = this.translateChapterTitles(titles, 180000).then(
+        (result) => {
+          this.titleJob = null;
+          return result;
+        },
+        () => {
+          this.titleJob = null;
+          return titles;
+        },
+      );
+    }
+
+    const finished = await this.withTimeout<string[] | null>(this.titleJob, this.titleWaitMs, null);
+    if (finished) return finished;
+
+    const latest = this.readJsonStorage<Record<string, string>>(this.chapterTitleCacheKey, {});
+    return titles.map((title) => latest[title] || title);
+  }
+
+  private async translateChapterTitles(titles: string[], budgetMs = 30000): Promise<string[]> {
     const cached = this.readJsonStorage<Record<string, string>>(this.chapterTitleCacheKey, {});
     const result = titles.map((title) => cached[title] || '');
     const missingIndexes = titles
@@ -644,14 +759,22 @@ class TomatoMTL implements Plugin.PluginBase {
 
     // Engine 2 (the site default) needs no API key, so titles use it first.
     // Engine 1 (translateHtml) is the fallback and also used when engine 1 is
-    // chosen in the settings. Titles are batched to avoid thousands of requests.
+    // chosen in the settings. Titles go out in big batches, several at a time,
+    // and the work stops after a time budget so opening the novel never hangs.
+    // Whatever is not done yet stays Chinese and is finished on the next refresh.
     const engine2 = this.readEngine() === 2;
     const batchSize = engine2 ? 60 : 20;
-    const pauseMs = engine2 ? 500 : 1200;
+    const concurrency = engine2 ? 4 : 1;
+    const pauseMs = engine2 ? 300 : 1200;
+    const startedAt = Date.now();
     let engine1Failed = false;
 
+    const batches: number[][] = [];
     for (let start = 0; start < missingIndexes.length; start += batchSize) {
-      const indexes = missingIndexes.slice(start, start + batchSize);
+      batches.push(missingIndexes.slice(start, start + batchSize));
+    }
+
+    const runBatch = async (indexes: number[]): Promise<void> => {
       const batchTitles = indexes.map((index) => titles[index]);
       let translated: string[] = [];
 
@@ -664,9 +787,14 @@ class TomatoMTL implements Plugin.PluginBase {
       }
 
       if (translated.length !== indexes.length && !engine1Failed) {
-        try {
-          translated = await this.translateHtmlTexts(batchTitles, 4);
-        } catch {
+        const viaEngine1 = await this.withTimeout<string[] | null>(
+          this.translateHtmlTexts(batchTitles, 2),
+          12000,
+          null,
+        );
+        if (viaEngine1 && viaEngine1.length === indexes.length) {
+          translated = viaEngine1;
+        } else {
           translated = [];
           engine1Failed = true;
         }
@@ -682,6 +810,17 @@ class TomatoMTL implements Plugin.PluginBase {
           }
         }
       }
+    };
+
+    for (let group = 0; group < batches.length; group += concurrency) {
+      if (Date.now() - startedAt > budgetMs) break;
+      await Promise.all(
+        batches
+          .slice(group, group + concurrency)
+          .map((indexes) => this.withTimeout<void>(runBatch(indexes), 25000, undefined)),
+      );
+      // Save after every round so progress survives an interrupted refresh.
+      this.writeJsonStorage(this.chapterTitleCacheKey, cached);
       await new Promise((resolve) => setTimeout(resolve, pauseMs));
     }
 
@@ -1054,29 +1193,20 @@ class TomatoMTL implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const run = async () => {
-      const now = Date.now();
-      const spacing = 1500 - (now - this.lastChapterFinishedAt);
-      if (spacing > 0) await new Promise((resolve) => setTimeout(resolve, spacing));
+    this.assertNoBotCheck();
 
-      try {
-        return await this.parseChapterNow(chapterPath);
-      } finally {
-        this.lastChapterFinishedAt = Date.now();
-      }
-    };
+    // Reserve a start slot 1.5 s after the previous one. A chapter that hangs
+    // can no longer hold up the ones behind it.
+    const startAt = Math.max(Date.now(), this.nextChapterAt);
+    this.nextChapterAt = startAt + 1500;
+    const waitMs = startAt - Date.now();
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
 
-    const previous = this.chapterQueue;
-    let release!: () => void;
-    this.chapterQueue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      return await run();
-    } finally {
-      release();
-    }
+    return this.deadline(
+      this.parseChapterNow(chapterPath),
+      this.chapterDeadlineMs,
+      'TomatoMTL took too long to load this chapter. Check your connection and try again.',
+    );
   }
 
   private readSetting(key: string): string {
@@ -1135,6 +1265,7 @@ class TomatoMTL implements Plugin.PluginBase {
     const url = this.absolute(chapterPath);
     const response = await this.request(url);
     const html = await response.text();
+    this.detectBotCheck(html);
 
     if (/You need to log in to read chapter content/i.test(html) ||
         /const\s+isLoggedIn\s*=\s*false/i.test(html)) {
